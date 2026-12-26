@@ -58,6 +58,10 @@ done
 set -- "${PARSED_ARGS[@]}"
 
 while [[ $# -gt 0 ]]; do
+  if [[ "$1" != "-h" && "$1" != "--help" && $# -lt 2 ]]; then
+    echo "Missing value for $1" >&2
+    exit 4
+  fi
   case $1 in
     --api-url)       API_URL="$2"; shift 2 ;;
     --api-token)     API_TOKEN="$2"; shift 2 ;;
@@ -118,20 +122,6 @@ else                              ok "Target:        domain $DOMAIN_ID";
 fi
 ok "Severity gate: $SEVERITY_GATE"
 
-# ── Sanity: token works ──────────────────────────────────────────────────
-step "Verifying token (GET /api/auth/tokens)"
-HTTP=$(curl --max-time 30 -sS -o /tmp/bl-tokens.json -w "%{http_code}" \
-  -H "Authorization: Bearer $API_TOKEN" \
-  "$API_URL/api/auth/tokens")
-if [[ "$HTTP" == "200" ]]; then
-  COUNT=$(jq '.tokens | length' /tmp/bl-tokens.json)
-  ok "Token valid ($COUNT token(s) visible to this org)"
-elif [[ "$HTTP" == "401" ]]; then
-  fail "Token rejected — verify it's not revoked + hasn't expired"
-else
-  fail "Unexpected HTTP $HTTP from /api/auth/tokens"
-fi
-
 # ── Trigger scan ─────────────────────────────────────────────────────────
 step "Triggering scan"
 if [[ -n "$REPO_ID" ]];      then ENDPOINT="$API_URL/api/repos/$REPO_ID/scan";
@@ -185,12 +175,12 @@ BYTES=$(wc -c < "$SARIF_PATH")
 SCHEMA=$(jq -r '.["$schema"] // empty' "$SARIF_PATH")
 VERSION=$(jq -r '.version // empty' "$SARIF_PATH")
 RULES=$(jq '[.runs[]?.tool.driver.rules[]?] | length' "$SARIF_PATH")
-RESULTS=$(jq '[.runs[]?.results[]?] | length' "$SARIF_PATH")
+RESULTS=$(jq '[.runs[]?.results[]? | select((.suppressions // []) | length == 0)] | length' "$SARIF_PATH")
 
 ok "Wrote $SARIF_PATH ($BYTES bytes)"
 ok "Schema: $SCHEMA"
 ok "Version: $VERSION"
-ok "Rules: $RULES, Results: $RESULTS"
+ok "Rules: $RULES, Results (unsuppressed): $RESULTS"
 
 [[ "$VERSION" != "2.1.0" ]] && warn "Expected SARIF 2.1.0, got $VERSION"
 
@@ -215,7 +205,7 @@ if ! VERDICT=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdi
   -H "Authorization: Bearer $API_TOKEN"); then
   fail "Could not get the BreachLens verdict. Check the API version and connection."
 fi
-if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | (.passed | type == "boolean") and has("reason"))' >/dev/null; then
+if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | has("reason") and ((.passed == true and .reason == null) or (.passed == false and (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))))' >/dev/null; then
   fail "Invalid BreachLens policy-verdict response."
 fi
 if [[ "$(printf '%s\n' "$VERDICT" | jq -r '.passed')" == "false" ]]; then

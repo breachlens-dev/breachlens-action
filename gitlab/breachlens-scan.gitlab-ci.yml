@@ -29,7 +29,7 @@
 # merge requests + the default branch):
 #
 #   include:
-#     - remote: 'https://raw.githubusercontent.com/breachlens-dev/breachlens-action/main/gitlab/breachlens-scan.gitlab-ci.yml'
+#     - remote: 'https://raw.githubusercontent.com/breachlens-dev/breachlens-action/v2/gitlab/breachlens-scan.gitlab-ci.yml'
 #   # then set the CI/CD variables above; override any default on the job, e.g.
 #   variables:
 #     BREACHLENS_SEVERITY_GATE: "HIGH"
@@ -78,12 +78,12 @@
       [ -n "$BREACHLENS_DOMAIN_ID" ]    && TARGETS=$((TARGETS + 1)) || true
       if [ "$TARGETS" -ne 1 ]; then
         echo "ERROR: set exactly one of BREACHLENS_REPO_ID / BREACHLENS_CONTAINER_ID / BREACHLENS_DOMAIN_ID"
-        exit 1
+        exit 4
       fi
 
       case "$BREACHLENS_SEVERITY_GATE" in
         CRITICAL|HIGH|MEDIUM|LOW|INFO|none|policy) ;;
-        *) echo "ERROR: BREACHLENS_SEVERITY_GATE must be CRITICAL/HIGH/MEDIUM/LOW/INFO/none/policy"; exit 1 ;;
+        *) echo "ERROR: BREACHLENS_SEVERITY_GATE must be CRITICAL/HIGH/MEDIUM/LOW/INFO/none/policy"; exit 4 ;;
       esac
 
       # Optional Cloudflare Access headers. Service-token id/secret contain no
@@ -124,9 +124,9 @@
       fi
 
       echo "POST $ENDPOINT"
-      RESP=$(curl --max-time 30 -fsS -X POST "$ENDPOINT" -H "$AUTH" $CF_ARGS $TLS_ARGS -H 'Content-Type: application/json' -d "$BODY")
+      RESP=$(curl --max-time 30 -fsS -X POST "$ENDPOINT" -H "$AUTH" $CF_ARGS $TLS_ARGS -H 'Content-Type: application/json' -d "$BODY") || exit 4
       SCAN_ID=$(echo "$RESP" | jq -r '.id // .scanJobId // empty')
-      [ -n "$SCAN_ID" ] || { echo "ERROR: no scan id in response: $RESP"; exit 1; }
+      [ -n "$SCAN_ID" ] || { echo "ERROR: no scan id in response: $RESP"; exit 4; }
       echo "Triggered scan $SCAN_ID"
 
       # ── 2. Poll to completion (or FAILED / CANCELLED / timeout) ─────────────────────────
@@ -145,7 +145,7 @@
       [ "$STATUS" = "COMPLETED" ] || { echo "ERROR: scan $SCAN_ID $STATUS"; exit 3; }
 
       # ── 3. Fetch SARIF ──────────────────────────────────────────────────────
-      curl --max-time 30 -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/export.sarif" -H "$AUTH" $CF_ARGS $TLS_ARGS -o breachlens.sarif
+      curl --max-time 30 -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/export.sarif" -H "$AUTH" $CF_ARGS $TLS_ARGS -o breachlens.sarif || exit 4
       echo "Wrote breachlens.sarif ($(wc -c < breachlens.sarif) bytes)"
 
       # Display unsuppressed counts and ask the API for the gate decision.
@@ -164,7 +164,7 @@
         echo "ERROR: Could not get the BreachLens verdict. Check the API version and connection."
         exit 4
       fi
-      if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | (.passed | type == "boolean") and has("reason"))' >/dev/null; then
+      if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | has("reason") and ((.passed == true and .reason == null) or (.passed == false and (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))))' >/dev/null; then
         echo "ERROR: Invalid BreachLens policy-verdict response."
         exit 4
       fi

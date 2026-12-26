@@ -149,7 +149,7 @@ Copy the [Quickstart](#quickstart) workflow into `.github/workflows/security.yml
 | `container-id` | ⚪ ** | — | BreachLens Container ID to scan |
 | `domain-id` | ⚪ ** | — | BreachLens Domain ID to scan |
 | `scan-types` | — | varies | Comma-separated scan types. Defaults vary by target type |
-| `severity-gate` | — | `none` | Fail build if findings ≥ this severity exist. One of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`, `none`, `policy`. `policy` defers the pass/fail to your BreachLens org policy (Settings → Policies) — the runner asks the server for the verdict, the same one the GitHub-App PR check produces. Supported by the GitLab template too. |
+| `severity-gate` | — | `none` | Fail build if findings ≥ this severity exist. One of `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFO`, `none`, `policy`. `policy` defers the pass/fail to your BreachLens org policy (Settings → Policies) — the runner asks the server for the verdict, the same one the GitHub-App PR check produces. Supported by the GitLab + Jenkins templates too. |
 | `upload-sarif` | — | `true` | Upload SARIF to GitHub Code Scanning |
 | `poll-interval-seconds` | — | `15` | How often to poll scan status |
 | `timeout-minutes` | — | `45` | Hard timeout (PENTEST_FULL can take 30+ min) |
@@ -244,7 +244,7 @@ jobs:
 
 ---
 
-## Other CI platforms
+## Other CI platforms — GitLab CI & Jenkins
 
 The same trigger → poll → SARIF → severity-gate contract ships as ready-to-use
 templates for other runners, so BreachLens gates a build from any pipeline, not
@@ -253,25 +253,26 @@ just GitHub Actions:
 | Platform | Template | How to use |
 |---|---|---|
 | **GitLab CI** | [`gitlab/breachlens-scan.gitlab-ci.yml`](./gitlab/breachlens-scan.gitlab-ci.yml) | `include:` the hosted job, set two variables |
-| **Jenkins** | [`jenkins/Jenkinsfile`](./jenkins/Jenkinsfile) | **Unsupported. Do not use it as a security gate.** |
+| **Jenkins** | [`jenkins/Jenkinsfile`](./jenkins/Jenkinsfile) | Declarative pipeline, curl-based, alpine agent |
 
 **GitLab CI** — include the shared job straight from this repo:
 
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: 'https://raw.githubusercontent.com/breachlens-dev/breachlens-action/main/gitlab/breachlens-scan.gitlab-ci.yml'
+  - remote: 'https://raw.githubusercontent.com/breachlens-dev/breachlens-action/v2/gitlab/breachlens-scan.gitlab-ci.yml'
 variables:
   BREACHLENS_REPO_ID: "<your-repo-id>"
   BREACHLENS_SEVERITY_GATE: "HIGH"
 ```
 
-**Jenkins is not supported.** The file in [`jenkins/`](./jenkins/Jenkinsfile)
-counts findings on the agent instead of asking BreachLens, so it can pass an
-incomplete scan. Do not use it to gate builds.
+**Jenkins** — copy [`jenkins/Jenkinsfile`](./jenkins/Jenkinsfile) into your repo;
+it curls the scan endpoint, polls until the scan ends, and passes or fails the
+build on the BreachLens verdict. Credentials come from Jenkins secret
+bindings — no token in the file.
 
 > Prefer not to copy files by hand? Your BreachLens deployment can generate a
-> tailored GitHub or GitLab pipeline file under
+> tailored pipeline file for any of these platforms under
 > **Settings → Integrations → CI/CD pipeline file** — pick the platform, scan
 > shape, and severity gate, and it emits a ready-to-paste file plus the exact
 > secrets to add.

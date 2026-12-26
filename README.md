@@ -15,7 +15,7 @@ BreachLens scans **server-side** — the GitHub runner just tells your BreachLen
 
 | Pattern | When to use | Example |
 |---|---|---|
-| **A. Composite action** | Multiple consumer teams, Marketplace listing, branded one-line `uses:` | `uses: breachlens-io/breachlens-action@v1` |
+| **A. Composite action** | Multiple consumer teams, Marketplace listing, branded one-line `uses:` | `uses: breachlens-dev/breachlens-action@v1` |
 | **B. Bash-only workflow** | Your own team's repos, fewer moving parts, immune to action-parser quirks | inline `curl` calls — see below |
 | **C. GitHub App** *(planned, Phase A8)* | Zero-config — install App once at org level, every repo auto-scans on push/PR | (none yet) |
 
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: breachlens-io/breachlens-action@v1
+      - uses: breachlens-dev/breachlens-action@v1
         with:
           api-url:       ${{ vars.BREACHLENS_API_URL }}
           api-token:     ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -259,7 +259,7 @@ Copy the [Quickstart](#quickstart) workflow into `.github/workflows/security.yml
 Use them in downstream steps:
 
 ```yaml
-- uses: breachlens-io/breachlens-action@v1
+- uses: breachlens-dev/breachlens-action@v1
   id: scan
   with: {...}
 
@@ -285,7 +285,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { security-events: write }
     steps:
-      - uses: breachlens-io/breachlens-action@v1
+      - uses: breachlens-dev/breachlens-action@v1
         with:
           api-url:        ${{ vars.BREACHLENS_API_URL }}
           api-token:      ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -298,7 +298,7 @@ jobs:
 ### Block PR merges if CRITICAL findings exist, but allow HIGH
 
 ```yaml
-- uses: breachlens-io/breachlens-action@v1
+- uses: breachlens-dev/breachlens-action@v1
   with:
     api-url:        ${{ vars.BREACHLENS_API_URL }}
     api-token:      ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -309,7 +309,7 @@ jobs:
 ### Container image scan on push to main
 
 ```yaml
-- uses: breachlens-io/breachlens-action@v1
+- uses: breachlens-dev/breachlens-action@v1
   with:
     api-url:        ${{ vars.BREACHLENS_API_URL }}
     api-token:      ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -417,13 +417,13 @@ For air-gapped deployments where GitHub-hosted runners can't reach your BreachLe
 This Action follows semantic versioning. Pin to a major version for non-breaking auto-updates:
 
 ```yaml
-uses: breachlens-io/breachlens-action@v1
+uses: breachlens-dev/breachlens-action@v1
 ```
 
 Or pin to a specific release for fully reproducible CI:
 
 ```yaml
-uses: breachlens-io/breachlens-action@v1.0.0
+uses: breachlens-dev/breachlens-action@v1.0.0
 ```
 
 ---
@@ -436,4 +436,4 @@ uses: breachlens-io/breachlens-action@v1.0.0
 
 ## Reporting issues
 
-Bug reports, feature requests, and pull requests welcome at the [main repo](https://github.com/breachlens-io/breachlens-action/issues). When filing a bug, please include the workflow snippet that reproduces it, the BreachLens deployment version, and a redacted excerpt of the failing step's logs.
+Bug reports, feature requests, and pull requests welcome at the [main repo](https://github.com/breachlens-dev/breachlens-action/issues). When filing a bug, please include the workflow snippet that reproduces it, the BreachLens deployment version, and a redacted excerpt of the failing step's logs.

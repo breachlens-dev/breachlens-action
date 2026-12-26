@@ -21,7 +21,7 @@ BreachLens scans **server-side** — the GitHub runner just tells your BreachLen
 
 **Pattern B is recommended for repos under your direct control** — it's ~30 lines of bash with no external action download. You can always switch to Pattern A later for external customers.
 
-Both patterns hit the same `/api/scans/from-github` endpoint, get the same SARIF, fail the same severity gates. The choice is purely about packaging.
+Both patterns hit the same `/api/scans/from-github` endpoint and export SARIF. Use the composite Action for server-side gates and coverage checks.
 
 ---
 
@@ -65,10 +65,18 @@ That single step:
 2. Polls until the scan completes (45-min default timeout)
 3. Downloads SARIF 2.1.0 results
 4. Renders a step summary table (Critical / High / Medium counts)
-5. Fails the build if findings at the gated severity exist
+5. Uses the API verdict to gate the build, including when coverage is incomplete
 6. Uploads SARIF to GitHub Code Scanning so findings appear in the **Security tab** + on **PR diffs**
 
 ---
+
+### API compatibility
+
+Upgrade the BreachLens API and workers before using this Action or the GitLab
+include. Every gate mode requests the server verdict. Scans completed before
+the upgrade report "coverage incomplete" until re-run. The "none" mode reports
+findings and still checks scan integrity. Counts omit suppressed findings, which
+remain in the SARIF artifact.
 
 ## Pattern B — Bash-only workflow (recommended for repos you control)
 
@@ -245,6 +253,7 @@ Copy the [Quickstart](#quickstart) workflow into `.github/workflows/security.yml
 | `critical-count` | Number of CRITICAL findings on the scan target |
 | `high-count` | Number of HIGH findings |
 | `medium-count` | Number of MEDIUM findings |
+| `exit-code` | 0 pass, 1 findings, 2 coverage incomplete, 3 failed or cancelled, 4 configuration or request error or timeout |
 | `sarif-path` | Local file path of the downloaded SARIF report |
 
 Use them in downstream steps:
@@ -377,7 +386,7 @@ The `partialFingerprints.breachlensFingerprint` keeps re-uploads stable — when
 | Scope | Endpoints | When to grant |
 |---|---|---|
 | `scans:trigger` | `POST /api/{repos\|containers\|domains}/:id/scan` | Always — required to run scans |
-| `scans:read` | `GET /api/scans/:id`, `GET /api/scans/:id/export.sarif` | Always — required to poll status + fetch SARIF |
+| `scans:read` | `GET /api/scans/:id`, `GET /api/scans/:id/export.sarif`, `GET /api/scans/:id/policy-verdict` | Always — required to poll status, fetch SARIF and read the gate verdict |
 | `findings:read` | `GET /api/findings`, summary stats | Required if downstream steps query findings beyond the SARIF |
 
 Tokens are **org-scoped** at mint time and cannot escalate to other orgs the user belongs to. The `lastUsedAt` timestamp updates on every authenticated request so operators can see "this token hasn't been used in N days — safe to revoke?"

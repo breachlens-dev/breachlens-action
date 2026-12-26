@@ -105,7 +105,7 @@ inputs:
     description: |
       Fail the build if findings of this severity or higher are present.
       One of: CRITICAL, HIGH, MEDIUM, LOW, INFO, none, policy.
-      Default 'none' = report findings but never fail the build.
+      Default 'none' = report findings; incomplete coverage still fails.
       Recommended for production: HIGH (allows MEDIUM noise without blocking).
       'policy' defers the pass/fail to BreachLens: it evaluates the policy that
       applies to this target (Settings → Policies — a per-repo assignment, else
@@ -136,11 +136,14 @@ inputs:
     default: '45'
 
 outputs:
+  exit-code:
+    description: '0 pass; 1 findings; 2 coverage incomplete; 3 scan failed/cancelled; 4 CLI/config/network error or timeout.'
+    value: ${{ steps.summarise.outputs.exit-code || steps.poll.outputs.exit-code || steps.fetch-sarif.outputs.exit-code || steps.trigger.outputs.exit-code || steps.validate.outputs.exit-code }}
   scan-id:
     description: 'BreachLens scan job ID that was triggered.'
     value: ${{ steps.trigger.outputs.scan-id }}
   status:
-    description: 'Final scan status (COMPLETED / FAILED).'
+    description: 'Final scan status (COMPLETED / FAILED / CANCELLED).'
     value: ${{ steps.poll.outputs.status }}
   critical-count:
     description: 'Number of CRITICAL findings on the scan target.'
@@ -159,8 +162,10 @@ runs:
   using: 'composite'
   steps:
     - name: Validate inputs
+      id: validate
       shell: bash
       run: |
+        trap 'echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4' ERR
         # Phase A7 — auto-discovery mode is the default when no
         # target ID is given. The action then uses GITHUB_REPOSITORY
         # to onboard the repo automatically. Operators with explicit
@@ -171,12 +176,12 @@ runs:
         [[ -n "${{ inputs.domain-id }}"    ]] && TARGETS_SET=$((TARGETS_SET + 1))
         if [[ $TARGETS_SET -gt 1 ]]; then
           echo "::error::Set at most one of repo-id, container-id, or domain-id (or none for auto-discovery)."
-          exit 1
+          echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
         fi
         # Exactly one auth method must be set. api-token preferred; session-cookie deprecated.
         if [[ -z "${{ inputs.api-token }}" && -z "${{ inputs.session-cookie }}" ]]; then
           echo "::error::Must provide either api-token (preferred) or session-cookie (deprecated)."
-          exit 1
+          echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
         fi
         if [[ -n "${{ inputs.session-cookie }}" && -z "${{ inputs.api-token }}" ]]; then
           echo "::warning::Using deprecated session-cookie auth. Mint a proper API token under Settings → API Tokens for a forward-compatible workflow."
@@ -184,14 +189,14 @@ runs:
         # Severity gate must be one of the allowed values.
         case "${{ inputs.severity-gate }}" in
           CRITICAL|HIGH|MEDIUM|LOW|INFO|none|policy) ;;
-          *) echo "::error::Invalid severity-gate '${{ inputs.severity-gate }}' — must be CRITICAL/HIGH/MEDIUM/LOW/INFO/none/policy."; exit 1 ;;
+          *) echo "::error::Invalid severity-gate '${{ inputs.severity-gate }}' — must be CRITICAL/HIGH/MEDIUM/LOW/INFO/none/policy."; echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4 ;;
         esac
         # Cloudflare Access service token is optional, but the pair is all-or-nothing.
         CF_ID="${{ inputs.cf-access-client-id }}"
         CF_SECRET="${{ inputs.cf-access-client-secret }}"
         if { [[ -n "$CF_ID" && -z "$CF_SECRET" ]] || [[ -z "$CF_ID" && -n "$CF_SECRET" ]]; }; then
           echo "::error::cf-access-client-id and cf-access-client-secret must be set together (or neither)."
-          exit 1
+          echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
         fi
         echo "✓ Inputs valid."
 
@@ -209,6 +214,7 @@ runs:
         CF_CLIENT_ID:     ${{ inputs.cf-access-client-id }}
         CF_CLIENT_SECRET: ${{ inputs.cf-access-client-secret }}
       run: |
+        trap 'echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4' ERR
         # Phase A7 — auto-discovery context. Composite actions can't use
         # the github expression context in step env blocks (parser rejects it),
         # so we read the runner's auto-injected env vars directly.
@@ -271,7 +277,7 @@ runs:
           # Auto-discovery — the new default.
           if [[ -z "$GH_REPOSITORY" ]]; then
             echo "::error::Auto-discovery requires the workflow to be running in a GitHub repo context."
-            exit 1
+            echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
           fi
           ENDPOINT="$API_URL/api/scans/from-github"
           # Build the JSON body with optional fields that pass through
@@ -291,7 +297,7 @@ runs:
 
         echo "POST $ENDPOINT"
         echo "Body: $BODY"
-        RESPONSE=$(curl -fsS -X POST "$ENDPOINT" \
+        RESPONSE=$(curl --max-time 30 -fsS -X POST "$ENDPOINT" \
           -H "$AUTH_HEADER" \
           "${CF_HEADERS[@]}" \
           -H "Content-Type: application/json" \
@@ -301,7 +307,7 @@ runs:
         SCAN_ID=$(echo "$RESPONSE" | jq -r '.id // .scanJobId // empty')
         if [[ -z "$SCAN_ID" ]]; then
           echo "::error::Failed to extract scan ID from response."
-          exit 1
+          echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
         fi
         echo "scan-id=$SCAN_ID" >> "$GITHUB_OUTPUT"
 
@@ -326,6 +332,7 @@ runs:
         CF_CLIENT_ID:      ${{ inputs.cf-access-client-id }}
         CF_CLIENT_SECRET:  ${{ inputs.cf-access-client-secret }}
       run: |
+        trap 'echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4' ERR
         if [[ -n "$API_TOKEN" ]]; then
           AUTH_HEADER="Authorization: Bearer $API_TOKEN"
         else
@@ -337,20 +344,21 @@ runs:
         fi
         DEADLINE=$(( $(date +%s) + (TIMEOUT_MIN * 60) ))
         STATUS=PENDING
-        while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" ]]; do
+        while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" && "$STATUS" != "CANCELLED" ]]; do
           if (( $(date +%s) > DEADLINE )); then
             echo "::error::Scan $SCAN_ID exceeded ${TIMEOUT_MIN}-minute timeout (last status: $STATUS)."
-            exit 1
+            echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
           fi
           sleep "$POLL_INTERVAL"
-          STATUS=$(curl -fsS "$API_URL/api/scans/$SCAN_ID" \
+          STATUS=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID" \
             -H "$AUTH_HEADER" "${CF_HEADERS[@]}" | jq -r '.status // "UNKNOWN"')
           echo "[poll] scan $SCAN_ID status: $STATUS"
         done
         echo "status=$STATUS" >> "$GITHUB_OUTPUT"
-        if [[ "$STATUS" == "FAILED" ]]; then
-          echo "::error::Scan $SCAN_ID failed."
-          exit 1
+        if [[ "$STATUS" == "FAILED" || "$STATUS" == "CANCELLED" ]]; then
+          echo "::error::Scan $SCAN_ID $STATUS."
+          echo "exit-code=3" >> "$GITHUB_OUTPUT"
+          exit 3
         fi
         echo "✓ Scan $SCAN_ID COMPLETED"
 
@@ -365,6 +373,7 @@ runs:
         CF_CLIENT_ID:     ${{ inputs.cf-access-client-id }}
         CF_CLIENT_SECRET: ${{ inputs.cf-access-client-secret }}
       run: |
+        trap 'echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4' ERR
         if [[ -n "$API_TOKEN" ]]; then
           AUTH_HEADER="Authorization: Bearer $API_TOKEN"
         else
@@ -375,7 +384,7 @@ runs:
           CF_HEADERS=(-H "CF-Access-Client-Id: $CF_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_CLIENT_SECRET")
         fi
         SARIF_PATH="breachlens-${SCAN_ID}.sarif"
-        curl -fsS "$API_URL/api/scans/$SCAN_ID/export.sarif" \
+        curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/export.sarif" \
           -H "$AUTH_HEADER" \
           "${CF_HEADERS[@]}" \
           -o "$SARIF_PATH"
@@ -396,13 +405,17 @@ runs:
         CF_CLIENT_ID:     ${{ inputs.cf-access-client-id }}
         CF_CLIENT_SECRET: ${{ inputs.cf-access-client-secret }}
       run: |
+        trap 'echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4' ERR
         # The SARIF properties bag carries `severity` directly.
         # Count by severity buckets the BreachLens way.
-        CRITICAL=$(jq '[.runs[].results[] | select(.properties.severity == "CRITICAL")] | length' "$SARIF_PATH")
-        HIGH=$(jq     '[.runs[].results[] | select(.properties.severity == "HIGH")]     | length' "$SARIF_PATH")
-        MEDIUM=$(jq   '[.runs[].results[] | select(.properties.severity == "MEDIUM")]   | length' "$SARIF_PATH")
-        LOW=$(jq      '[.runs[].results[] | select(.properties.severity == "LOW")]      | length' "$SARIF_PATH")
-        INFO=$(jq     '[.runs[].results[] | select(.properties.severity == "INFO")]     | length' "$SARIF_PATH")
+        CRITICAL=$(jq '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "CRITICAL")] | length' "$SARIF_PATH")
+        HIGH=$(jq     '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "HIGH")]     | length' "$SARIF_PATH")
+        MEDIUM=$(jq   '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "MEDIUM")]   | length' "$SARIF_PATH")
+        LOW=$(jq      '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "LOW")]      | length' "$SARIF_PATH")
+        INFO=$(jq     '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "INFO")]     | length' "$SARIF_PATH")
+        # UNRATED = the scanner supplied no severity. Shown for transparency but
+        # The server decides which findings contribute to gate verdicts.
+        UNRATED=$(jq  '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "UNRATED")]  | length' "$SARIF_PATH")
 
         echo "critical=$CRITICAL" >> "$GITHUB_OUTPUT"
         echo "high=$HIGH"         >> "$GITHUB_OUTPUT"
@@ -419,42 +432,34 @@ runs:
         | 🟡 Medium   | $MEDIUM   |
         | 🔵 Low      | $LOW      |
         | ⚪ Info     | $INFO     |
+        | ◻️ Unrated  | $UNRATED  |
 
         **Severity gate:** \`$SEVERITY_GATE\`
         EOF
 
-        # Severity gate — fail the build if findings >= the gate exist.
-        # Order: CRITICAL > HIGH > MEDIUM > LOW > INFO > none.
-        case "$SEVERITY_GATE" in
-          CRITICAL) (( CRITICAL > 0 )) && { echo "::error::Severity gate CRITICAL: found $CRITICAL critical findings."; exit 1; } ;;
-          HIGH)     (( CRITICAL + HIGH > 0 )) && { echo "::error::Severity gate HIGH: found $((CRITICAL + HIGH)) HIGH-or-above findings."; exit 1; } ;;
-          MEDIUM)   (( CRITICAL + HIGH + MEDIUM > 0 )) && { echo "::error::Severity gate MEDIUM: found $((CRITICAL + HIGH + MEDIUM)) MEDIUM-or-above findings."; exit 1; } ;;
-          LOW)      (( CRITICAL + HIGH + MEDIUM + LOW > 0 )) && { echo "::error::Severity gate LOW: found $((CRITICAL + HIGH + MEDIUM + LOW)) LOW-or-above findings."; exit 1; } ;;
-          INFO)     (( CRITICAL + HIGH + MEDIUM + LOW + INFO > 0 )) && { echo "::error::Severity gate INFO: found $((CRITICAL + HIGH + MEDIUM + LOW + INFO)) total findings."; exit 1; } ;;
-          none)     echo "✓ Severity gate disabled — findings reported but build will not fail." ;;
-          policy)
-            # Defer the gate to BreachLens: evaluate the policy that applies to
-            # this target server-side and gate on its verdict — the same one the
-            # GitHub-App PR check produces. The runner never sees the policy rules.
-            if [[ -n "$API_TOKEN" ]]; then AUTH_HEADER="Authorization: Bearer $API_TOKEN"; else AUTH_HEADER="Cookie: connect.sid=$SESSION"; fi
-            CF_HEADERS=()
-            if [[ -n "$CF_CLIENT_ID" && -n "$CF_CLIENT_SECRET" ]]; then
-              CF_HEADERS=(-H "CF-Access-Client-Id: $CF_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_CLIENT_SECRET")
-            fi
-            VERDICT=$(curl -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdict" -H "$AUTH_HEADER" "${CF_HEADERS[@]}")
-            RESULT=$(echo "$VERDICT" | jq -r '.verdict // "neutral"')
-            PNAME=$(echo "$VERDICT" | jq -r '.policyName // "org policy"')
-            if [[ "$RESULT" == "failure" ]]; then
-              echo "$VERDICT" | jq -r '.violations[]? | "::error::policy: \(.message)"'
-              echo "::error::Org policy \"$PNAME\" failed the build."
-              exit 1
-            elif [[ "$RESULT" == "neutral" ]]; then
-              echo "✓ No BreachLens policy applies — findings reported but build will not fail."
-            else
-              echo "✓ Org policy \"$PNAME\": passed."
-            fi
-            ;;
-        esac
+        # Every mode uses the server's scan selection and coverage decision.
+        if [[ -n "$API_TOKEN" ]]; then AUTH_HEADER="Authorization: Bearer $API_TOKEN"; else AUTH_HEADER="Cookie: connect.sid=$SESSION"; fi
+        CF_HEADERS=()
+        if [[ -n "$CF_CLIENT_ID" && -n "$CF_CLIENT_SECRET" ]]; then
+          CF_HEADERS=(-H "CF-Access-Client-Id: $CF_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_CLIENT_SECRET")
+        fi
+        VERDICT=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdict?gate=$SEVERITY_GATE" -H "$AUTH_HEADER" "${CF_HEADERS[@]}")
+        if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | (.passed | type == "boolean") and has("reason"))' >/dev/null; then
+          echo "::error::Invalid BreachLens policy-verdict response."
+          echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
+        fi
+        CODE=0
+        if [[ $(echo "$VERDICT" | jq -r '.passed') == "false" ]]; then
+          case $(echo "$VERDICT" | jq -r '.reason') in
+            'coverage incomplete') CODE=2 ;;
+            'scan failed') CODE=3 ;;
+            findings) CODE=1 ;;
+            *) CODE=4 ;;
+          esac
+          echo "$VERDICT" | jq -r '.violations[]? | "::error::\(.message)"'
+        fi
+        echo "exit-code=$CODE" >> "$GITHUB_OUTPUT"
+        exit "$CODE"
 
     - name: Upload SARIF to GitHub Code Scanning
       # `always()` so this step runs even when the severity gate above
@@ -467,7 +472,5 @@ runs:
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ steps.fetch-sarif.outputs.path }}
-        # Category groups uploads — using the scan ID lets re-uploads
-        # for the same commit replace the prior result instead of
-        # appending duplicates.
-        category: breachlens-${{ steps.trigger.outputs.scan-id }}
+        # The SARIF automationDetails.id supplies a stable target category
+        # and the scan ID as the per-upload run instance.

@@ -50,9 +50,8 @@
     BREACHLENS_DOMAIN_ID: ""
     # Gate + tuning:
     BREACHLENS_SEVERITY_GATE: "none"      # CRITICAL|HIGH|MEDIUM|LOW|INFO|none|policy
-    # "policy" defers the pass/fail to BreachLens: it evaluates the policy that
-    # applies to this target (Settings → Policies) and returns the same verdict
-    # the GitHub-App PR check produces. Manage the gate centrally, not in this file.
+    # All modes use the server verdict. "policy" selects the org's policy.
+    # "none" reports findings and still requires complete scan coverage.
     BREACHLENS_SCAN_TYPES: ""             # csv e.g. SAST,SCA,SECRET,IAC ; blank = server default
     BREACHLENS_POLL_INTERVAL: "15"        # seconds between status polls
     BREACHLENS_TIMEOUT_MIN: "45"          # hard timeout (PENTEST_FULL can take 30+ min)
@@ -125,71 +124,62 @@
       fi
 
       echo "POST $ENDPOINT"
-      RESP=$(curl -fsS -X POST "$ENDPOINT" -H "$AUTH" $CF_ARGS $TLS_ARGS -H 'Content-Type: application/json' -d "$BODY")
+      RESP=$(curl --max-time 30 -fsS -X POST "$ENDPOINT" -H "$AUTH" $CF_ARGS $TLS_ARGS -H 'Content-Type: application/json' -d "$BODY")
       SCAN_ID=$(echo "$RESP" | jq -r '.id // .scanJobId // empty')
       [ -n "$SCAN_ID" ] || { echo "ERROR: no scan id in response: $RESP"; exit 1; }
       echo "Triggered scan $SCAN_ID"
 
-      # ── 2. Poll to completion (or FAILED / timeout) ─────────────────────────
+      # ── 2. Poll to completion (or FAILED / CANCELLED / timeout) ─────────────────────────
       DEADLINE=$(( $(date +%s) + BREACHLENS_TIMEOUT_MIN * 60 ))
       STATUS=PENDING
-      while [ "$STATUS" != "COMPLETED" ] && [ "$STATUS" != "FAILED" ]; do
+      while [ "$STATUS" != "COMPLETED" ] && [ "$STATUS" != "FAILED" ] && [ "$STATUS" != "CANCELLED" ]; do
         if [ "$(date +%s)" -gt "$DEADLINE" ]; then
           echo "ERROR: scan $SCAN_ID exceeded ${BREACHLENS_TIMEOUT_MIN}-min timeout (last status: $STATUS)"
-          exit 1
+          exit 4
         fi
         sleep "$BREACHLENS_POLL_INTERVAL"
-        STATUS=$(curl -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID" -H "$AUTH" $CF_ARGS $TLS_ARGS | jq -r '.status // "UNKNOWN"')
+        POLL=$(curl --max-time 30 -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID" -H "$AUTH" $CF_ARGS $TLS_ARGS) || exit 4
+        STATUS=$(printf '%s\n' "$POLL" | jq -r '.status // "UNKNOWN"')
         echo "[poll] $STATUS"
       done
-      [ "$STATUS" != "FAILED" ] || { echo "ERROR: scan $SCAN_ID FAILED"; exit 1; }
+      [ "$STATUS" = "COMPLETED" ] || { echo "ERROR: scan $SCAN_ID $STATUS"; exit 3; }
 
       # ── 3. Fetch SARIF ──────────────────────────────────────────────────────
-      curl -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/export.sarif" -H "$AUTH" $CF_ARGS $TLS_ARGS -o breachlens.sarif
+      curl --max-time 30 -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/export.sarif" -H "$AUTH" $CF_ARGS $TLS_ARGS -o breachlens.sarif
       echo "Wrote breachlens.sarif ($(wc -c < breachlens.sarif) bytes)"
 
-      # ── 4. Count by severity + gate ─────────────────────────────────────────
-      C=$(jq '[.runs[]?.results[]? | select(.properties.severity == "CRITICAL")] | length' breachlens.sarif)
-      H=$(jq '[.runs[]?.results[]? | select(.properties.severity == "HIGH")]     | length' breachlens.sarif)
-      M=$(jq '[.runs[]?.results[]? | select(.properties.severity == "MEDIUM")]   | length' breachlens.sarif)
-      L=$(jq '[.runs[]?.results[]? | select(.properties.severity == "LOW")]      | length' breachlens.sarif)
-      I=$(jq '[.runs[]?.results[]? | select(.properties.severity == "INFO")]     | length' breachlens.sarif)
-      echo "findings — C:$C H:$H M:$M L:$L I:$I"
+      # Display unsuppressed counts and ask the API for the gate decision.
+      count_severity() {
+        jq --arg severity "$1" '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == $severity)] | length' breachlens.sarif
+      }
+      C=$(count_severity CRITICAL)
+      H=$(count_severity HIGH)
+      M=$(count_severity MEDIUM)
+      L=$(count_severity LOW)
+      I=$(count_severity INFO)
+      U=$(count_severity UNRATED)
+      echo "findings — C:$C H:$H M:$M L:$L I:$I U:$U"
 
-      # ── 5. policy gate (defer to BreachLens) ────────────────────────────────
-      # Ask BreachLens for the verdict on the policy that applies to this target
-      # and gate on it — the same verdict the GitHub-App PR check produces. The
-      # runner never sees the policy rules. Terminal: exits before the numeric gate.
-      if [ "$BREACHLENS_SEVERITY_GATE" = "policy" ]; then
-        VERDICT=$(curl -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/policy-verdict" -H "$AUTH" $CF_ARGS $TLS_ARGS)
-        RESULT=$(echo "$VERDICT" | jq -r '.verdict // "neutral"')
-        PNAME=$(echo "$VERDICT" | jq -r '.policyName // "org policy"')
-        if [ "$RESULT" = "failure" ]; then
-          echo "$VERDICT" | jq -r '.violations[]? | "policy: \(.message)"'
-          echo "Org policy \"$PNAME\" failed the pipeline."
-          exit 1
-        elif [ "$RESULT" = "neutral" ]; then
-          echo "No BreachLens policy applies — findings reported but pipeline will not fail."
-        else
-          echo "Org policy \"$PNAME\": passed."
-        fi
-        exit 0
+      if ! VERDICT=$(curl --max-time 30 -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/policy-verdict?gate=$BREACHLENS_SEVERITY_GATE" -H "$AUTH" $CF_ARGS $TLS_ARGS); then
+        echo "ERROR: Could not get the BreachLens verdict. Check the API version and connection."
+        exit 4
       fi
-
-      # Gate order: CRITICAL > HIGH > MEDIUM > LOW > INFO. `none` never fails.
-      case "$BREACHLENS_SEVERITY_GATE" in
-        CRITICAL) N=$C ;;
-        HIGH)     N=$(( C + H )) ;;
-        MEDIUM)   N=$(( C + H + M )) ;;
-        LOW)      N=$(( C + H + M + L )) ;;
-        INFO)     N=$(( C + H + M + L + I )) ;;
-        none)     N=0 ;;
-      esac
-      if [ "$BREACHLENS_SEVERITY_GATE" != "none" ] && [ "$N" -gt 0 ]; then
-        echo "Severity gate $BREACHLENS_SEVERITY_GATE: $N finding(s) at or above threshold — failing pipeline."
-        exit 1
+      if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | (.passed | type == "boolean") and has("reason"))' >/dev/null; then
+        echo "ERROR: Invalid BreachLens policy-verdict response."
+        exit 4
       fi
-      echo "Severity gate $BREACHLENS_SEVERITY_GATE: passed."
+      if [ "$(printf '%s\n' "$VERDICT" | jq -r '.passed')" = "false" ]; then
+        REASON=$(printf '%s\n' "$VERDICT" | jq -r '.reason')
+        echo "ERROR: BreachLens gate $BREACHLENS_SEVERITY_GATE: $REASON"
+        printf '%s\n' "$VERDICT" | jq -r '.violations[]? | .message'
+        case "$REASON" in
+          findings) exit 1 ;;
+          'coverage incomplete') exit 2 ;;
+          'scan failed') exit 3 ;;
+          *) exit 4 ;;
+        esac
+      fi
+      echo "BreachLens gate $BREACHLENS_SEVERITY_GATE: passed."
   artifacts:
     when: always
     expire_in: 1 week

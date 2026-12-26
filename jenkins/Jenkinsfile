@@ -1,3 +1,8 @@
+// UNSUPPORTED - DO NOT USE AS A SECURITY GATE.
+// This file counts findings on the agent instead of asking BreachLens for the
+// verdict, so it can PASS an incomplete scan and fail on accepted-risk findings.
+// Use the GitHub Action or the Bash workflow.
+//
 // BreachLens security scan — Jenkins declarative pipeline template
 // =============================================================================
 // Triggers a BreachLens scan, waits for completion, downloads the SARIF, and

@@ -23,9 +23,13 @@
 # Or with a severity gate:
 #   ./test-locally.sh --severity-gate=HIGH
 #
+# Exit codes: 0 pass, 1 findings, 2 coverage incomplete, 3 scan failed or
+# cancelled, 4 configuration, request or timeout error.
+#
 # Requirements: bash 4+, curl, jq.
 
 set -euo pipefail
+trap 'exit 4' ERR
 
 # ── Defaults ─────────────────────────────────────────────────────────────
 API_URL="${BREACHLENS_API_URL:-http://localhost:3000}"
@@ -70,7 +74,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown arg: $1" >&2
-      exit 2
+      exit 4
       ;;
   esac
 done
@@ -86,7 +90,7 @@ fi
 step()    { printf "%s▸%s %s\n" "${C_BLUE}${C_BOLD}" "${C_RESET}" "$1"; }
 ok()      { printf "  %s✓%s %s\n" "${C_GREEN}" "${C_RESET}" "$1"; }
 warn()    { printf "  %s!%s %s\n" "${C_YELLOW}" "${C_RESET}" "$1"; }
-fail()    { printf "  %s✗%s %s\n" "${C_RED}" "${C_RESET}" "$1" >&2; exit 1; }
+fail()    { printf "  %s✗%s %s\n" "${C_RED}" "${C_RESET}" "$1" >&2; exit "${2:-4}"; }
 detail()  { printf "    %s%s%s\n" "${C_DIM}" "$1" "${C_RESET}"; }
 
 # ── Validate inputs ──────────────────────────────────────────────────────
@@ -102,8 +106,8 @@ TARGETS_SET=0
 [[ $TARGETS_SET -gt 1 ]] && fail "Multiple targets set — pick exactly one."
 
 case "$SEVERITY_GATE" in
-  CRITICAL|HIGH|MEDIUM|LOW|INFO|none) ;;
-  *) fail "Invalid --severity-gate '$SEVERITY_GATE' (use CRITICAL|HIGH|MEDIUM|LOW|INFO|none)" ;;
+  CRITICAL|HIGH|MEDIUM|LOW|INFO|none|policy) ;;
+  *) fail "Invalid --severity-gate '$SEVERITY_GATE' (use CRITICAL|HIGH|MEDIUM|LOW|INFO|none|policy)" ;;
 esac
 
 ok "API URL:       $API_URL"
@@ -116,7 +120,7 @@ ok "Severity gate: $SEVERITY_GATE"
 
 # ── Sanity: token works ──────────────────────────────────────────────────
 step "Verifying token (GET /api/auth/tokens)"
-HTTP=$(curl -sS -o /tmp/bl-tokens.json -w "%{http_code}" \
+HTTP=$(curl --max-time 30 -sS -o /tmp/bl-tokens.json -w "%{http_code}" \
   -H "Authorization: Bearer $API_TOKEN" \
   "$API_URL/api/auth/tokens")
 if [[ "$HTTP" == "200" ]]; then
@@ -144,7 +148,7 @@ fi
 detail "POST $ENDPOINT"
 detail "body: $BODY"
 
-RESPONSE=$(curl -fsS -X POST "$ENDPOINT" \
+RESPONSE=$(curl --max-time 30 -fsS -X POST "$ENDPOINT" \
   -H "Authorization: Bearer $API_TOKEN" \
   -H "Content-Type: application/json" \
   -d "$BODY")
@@ -157,22 +161,22 @@ ok "Scan triggered: $SCAN_ID"
 step "Polling for completion (timeout ${TIMEOUT_MIN} min, poll every ${POLL_INTERVAL}s)"
 DEADLINE=$(( $(date +%s) + (TIMEOUT_MIN * 60) ))
 STATUS=PENDING
-while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" ]]; do
+while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" && "$STATUS" != "CANCELLED" ]]; do
   if (( $(date +%s) > DEADLINE )); then
     fail "Scan exceeded ${TIMEOUT_MIN}-minute timeout (last status: $STATUS)"
   fi
   sleep "$POLL_INTERVAL"
-  STATUS=$(curl -fsS "$API_URL/api/scans/$SCAN_ID" \
+  STATUS=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID" \
     -H "Authorization: Bearer $API_TOKEN" | jq -r '.status // "UNKNOWN"')
   detail "[$(date +%H:%M:%S)] status: $STATUS"
 done
-[[ "$STATUS" == "FAILED" ]] && fail "Scan reported FAILED"
+if [[ "$STATUS" != "COMPLETED" ]]; then fail "Scan reported $STATUS" 3; fi
 ok "Scan COMPLETED"
 
 # ── Fetch SARIF ──────────────────────────────────────────────────────────
 step "Fetching SARIF"
 SARIF_PATH="/tmp/breachlens-${SCAN_ID}.sarif"
-HTTP=$(curl -sS -o "$SARIF_PATH" -w "%{http_code}" \
+HTTP=$(curl --max-time 30 -sS -o "$SARIF_PATH" -w "%{http_code}" \
   -H "Authorization: Bearer $API_TOKEN" \
   "$API_URL/api/scans/$SCAN_ID/export.sarif")
 [[ "$HTTP" != "200" ]] && fail "SARIF fetch returned HTTP $HTTP"
@@ -180,8 +184,8 @@ HTTP=$(curl -sS -o "$SARIF_PATH" -w "%{http_code}" \
 BYTES=$(wc -c < "$SARIF_PATH")
 SCHEMA=$(jq -r '.["$schema"] // empty' "$SARIF_PATH")
 VERSION=$(jq -r '.version // empty' "$SARIF_PATH")
-RULES=$(jq '[.runs[].tool.driver.rules[]] | length' "$SARIF_PATH")
-RESULTS=$(jq '[.runs[].results[]] | length' "$SARIF_PATH")
+RULES=$(jq '[.runs[]?.tool.driver.rules[]?] | length' "$SARIF_PATH")
+RESULTS=$(jq '[.runs[]?.results[]?] | length' "$SARIF_PATH")
 
 ok "Wrote $SARIF_PATH ($BYTES bytes)"
 ok "Schema: $SCHEMA"
@@ -192,11 +196,11 @@ ok "Rules: $RULES, Results: $RESULTS"
 
 # ── Count findings by severity ───────────────────────────────────────────
 step "Severity breakdown"
-CRITICAL=$(jq '[.runs[].results[] | select(.properties.severity == "CRITICAL")] | length' "$SARIF_PATH")
-HIGH=$(jq     '[.runs[].results[] | select(.properties.severity == "HIGH")]     | length' "$SARIF_PATH")
-MEDIUM=$(jq   '[.runs[].results[] | select(.properties.severity == "MEDIUM")]   | length' "$SARIF_PATH")
-LOW=$(jq      '[.runs[].results[] | select(.properties.severity == "LOW")]      | length' "$SARIF_PATH")
-INFO=$(jq     '[.runs[].results[] | select(.properties.severity == "INFO")]     | length' "$SARIF_PATH")
+CRITICAL=$(jq '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "CRITICAL")] | length' "$SARIF_PATH")
+HIGH=$(jq     '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "HIGH")]     | length' "$SARIF_PATH")
+MEDIUM=$(jq   '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "MEDIUM")]   | length' "$SARIF_PATH")
+LOW=$(jq      '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "LOW")]      | length' "$SARIF_PATH")
+INFO=$(jq     '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == "INFO")]     | length' "$SARIF_PATH")
 
 printf "  %s%-12s%s %s%5d%s\n" "${C_RED}"     "Critical:" "${C_RESET}" "${C_RED}"     "$CRITICAL" "${C_RESET}"
 printf "  %s%-12s%s %s%5d%s\n" "${C_RED}"     "High:"     "${C_RESET}" "${C_RED}"     "$HIGH"     "${C_RESET}"
@@ -204,20 +208,27 @@ printf "  %s%-12s%s %s%5d%s\n" "${C_YELLOW}"  "Medium:"   "${C_RESET}" "${C_YELL
 printf "  %s%-12s%s %5d\n"     "${C_BLUE}"    "Low:"      "${C_RESET}"                "$LOW"
 printf "  %s%-12s%s %5d\n"     "${C_DIM}"     "Info:"     "${C_RESET}"                "$INFO"
 
-# ── Apply severity gate ──────────────────────────────────────────────────
+# ── Ask BreachLens for the verdict ───────────────────────────────────────
+# The server decides every gate mode. The counts above are for display only.
 step "Severity gate ($SEVERITY_GATE)"
-GATE_FAIL=0
-case "$SEVERITY_GATE" in
-  CRITICAL) (( CRITICAL > 0 )) && GATE_FAIL=$CRITICAL ;;
-  HIGH)     GATE_FAIL=$((CRITICAL + HIGH)) ;;
-  MEDIUM)   GATE_FAIL=$((CRITICAL + HIGH + MEDIUM)) ;;
-  LOW)      GATE_FAIL=$((CRITICAL + HIGH + MEDIUM + LOW)) ;;
-  INFO)     GATE_FAIL=$((CRITICAL + HIGH + MEDIUM + LOW + INFO)) ;;
-  none)     ok "Gate disabled — would not fail build"; GATE_FAIL=0 ;;
-esac
-if (( GATE_FAIL > 0 )); then
-  fail "Gate would fail the build: $GATE_FAIL finding(s) at $SEVERITY_GATE-or-above"
+if ! VERDICT=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdict?gate=$SEVERITY_GATE" \
+  -H "Authorization: Bearer $API_TOKEN"); then
+  fail "Could not get the BreachLens verdict. Check the API version and connection."
 fi
+if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | (.passed | type == "boolean") and has("reason"))' >/dev/null; then
+  fail "Invalid BreachLens policy-verdict response."
+fi
+if [[ "$(printf '%s\n' "$VERDICT" | jq -r '.passed')" == "false" ]]; then
+  REASON=$(printf '%s\n' "$VERDICT" | jq -r '.reason')
+  printf '%s\n' "$VERDICT" | jq -r '.violations[]? | .message'
+  case "$REASON" in
+    findings)              fail "Gate failed: findings" 1 ;;
+    'coverage incomplete') fail "Gate failed: coverage incomplete" 2 ;;
+    'scan failed')         fail "Gate failed: scan failed" 3 ;;
+    *)                     fail "Unrecognised verdict reason: $REASON" ;;
+  esac
+fi
+ok "Gate passed"
 
 step "End-to-end test ${C_GREEN}${C_BOLD}PASSED${C_RESET}"
 detail "scan-id:    $SCAN_ID"

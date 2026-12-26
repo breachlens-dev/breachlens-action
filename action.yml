@@ -444,7 +444,18 @@ runs:
           CF_HEADERS=(-H "CF-Access-Client-Id: $CF_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_CLIENT_SECRET")
         fi
         VERDICT=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdict?gate=$SEVERITY_GATE" -H "$AUTH_HEADER" "${CF_HEADERS[@]}")
-        if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | has("reason") and ((.passed == true and .reason == null) or (.passed == false and (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))))' >/dev/null; then
+        if ! printf '%s\n' "$VERDICT" | jq -es '
+          length == 1 and (.[0] |
+            type == "object" and has("reason") and
+            (.violations | type == "array" and all(.[]; type == "object" and (.message | type == "string"))) and
+            (
+              (.passed == true and (.verdict == "success" or .verdict == "neutral") and
+               .reason == null and (.violations | length == 0)) or
+              (.passed == false and .verdict == "failure" and
+               (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))
+            )
+          )
+        ' >/dev/null; then
           echo "::error::Invalid BreachLens policy-verdict response."
           echo "exit-code=4" >> "$GITHUB_OUTPUT"; exit 4
         fi

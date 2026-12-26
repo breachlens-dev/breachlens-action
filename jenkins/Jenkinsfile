@@ -134,7 +134,18 @@ pipeline {
           # 4. BreachLens decides the gate in every mode
           VERDICT=$(curl --max-time 30 -fsS "$BREACHLENS_API_URL/api/scans/$SCAN_ID/policy-verdict?gate=$BREACHLENS_SEVERITY_GATE" -H "$AUTH" $CF_ARGS) || {
             echo "ERROR: could not get the BreachLens verdict. Check the API version and connection."; exit 4; }
-          printf '%s' "$VERDICT" | jq -es 'length == 1 and (.[0] | has("reason") and ((.passed == true and .reason == null) or (.passed == false and (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))))' >/dev/null || {
+          printf '%s' "$VERDICT" | jq -es '
+            length == 1 and (.[0] |
+              type == "object" and has("reason") and
+              (.violations | type == "array" and all(.[]; type == "object" and (.message | type == "string"))) and
+              (
+                (.passed == true and (.verdict == "success" or .verdict == "neutral") and
+                 .reason == null and (.violations | length == 0)) or
+                (.passed == false and .verdict == "failure" and
+                 (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))
+              )
+            )
+          ' >/dev/null || {
             echo "ERROR: invalid BreachLens policy-verdict response."; exit 4; }
           if [ "$(printf '%s' "$VERDICT" | jq -r '.passed')" = "false" ]; then
             REASON=$(printf '%s' "$VERDICT" | jq -r '.reason')

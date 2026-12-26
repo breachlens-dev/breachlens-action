@@ -205,7 +205,18 @@ if ! VERDICT=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdi
   -H "Authorization: Bearer $API_TOKEN"); then
   fail "Could not get the BreachLens verdict. Check the API version and connection."
 fi
-if ! printf '%s\n' "$VERDICT" | jq -es 'length == 1 and (.[0] | has("reason") and ((.passed == true and .reason == null) or (.passed == false and (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))))' >/dev/null; then
+if ! printf '%s\n' "$VERDICT" | jq -es '
+  length == 1 and (.[0] |
+    type == "object" and has("reason") and
+    (.violations | type == "array" and all(.[]; type == "object" and (.message | type == "string"))) and
+    (
+      (.passed == true and (.verdict == "success" or .verdict == "neutral") and
+       .reason == null and (.violations | length == 0)) or
+      (.passed == false and .verdict == "failure" and
+       (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))
+    )
+  )
+' >/dev/null; then
   fail "Invalid BreachLens policy-verdict response."
 fi
 if [[ "$(printf '%s\n' "$VERDICT" | jq -r '.passed')" == "false" ]]; then

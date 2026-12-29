@@ -15,13 +15,13 @@ BreachLens scans **server-side** — the GitHub runner just tells your BreachLen
 
 | Pattern | When to use | Example |
 |---|---|---|
-| **A. Composite action** | Multiple consumer teams, Marketplace listing, branded one-line `uses:` | `uses: breachlens-dev/breachlens-action@v1` |
-| **B. Bash-only workflow** | Your own team's repos, fewer moving parts, immune to action-parser quirks | inline `curl` calls — see below |
+| **A. Composite action** | Multiple consumer teams, Marketplace listing, branded one-line `uses:` | `uses: breachlens-dev/breachlens-action@v2` |
+| **B. Bash-only workflow** | Your own team's repos, fewer moving parts, immune to action-parser quirks | [`bash-only-workflow.yml`](./bash-only-workflow.yml) |
 | **C. GitHub App** *(planned, Phase A8)* | Zero-config — install App once at org level, every repo auto-scans on push/PR | (none yet) |
 
-**Pattern B is recommended for repos under your direct control** — it's ~30 lines of bash with no external action download. You can always switch to Pattern A later for external customers.
+**Pattern B is recommended for repos under your direct control** — it is one workflow file with no external scan action to download. You can always switch to Pattern A later for external customers.
 
-Both patterns hit the same `/api/scans/from-github` endpoint, get the same SARIF, fail the same severity gates. The choice is purely about packaging.
+Both patterns hit the same `/api/scans/from-github` endpoint, export SARIF, and take the pass/fail decision, including coverage, from BreachLens.
 
 ---
 
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: breachlens-dev/breachlens-action@v1
+      - uses: breachlens-dev/breachlens-action@v2
         with:
           api-url:       ${{ vars.BREACHLENS_API_URL }}
           api-token:     ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -65,112 +65,44 @@ That single step:
 2. Polls until the scan completes (45-min default timeout)
 3. Downloads SARIF 2.1.0 results
 4. Renders a step summary table (Critical / High / Medium counts)
-5. Fails the build if findings at the gated severity exist
+5. Uses the API verdict to gate the build, including when coverage is incomplete
 6. Uploads SARIF to GitHub Code Scanning so findings appear in the **Security tab** + on **PR diffs**
 
 ---
 
+### API compatibility
+
+Upgrade the BreachLens API and workers before using this Action or the GitLab
+include. Every gate mode requests the server verdict. Scans completed before
+the upgrade report "coverage incomplete" until re-run. The "none" mode reports
+findings and still checks scan integrity. Counts omit suppressed findings, which
+remain in the SARIF artifact.
+
 ## Pattern B — Bash-only workflow (recommended for repos you control)
 
-Same end-to-end flow, no external action dependency. **GitHub doesn't download anything from the BreachLens repo** — the workflow is fully self-contained:
+Same end-to-end flow, no external scan action. Copy
+[`bash-only-workflow.yml`](./bash-only-workflow.yml) to
+`.github/workflows/security.yml` in your repository, set the
+`BREACHLENS_API_URL` variable and the `BREACHLENS_API_TOKEN` secret, and choose
+`SEVERITY_GATE`. The only upstream action it uses is GitHub's own
+`github/codeql-action/upload-sarif`.
 
-```yaml
-name: Security scan
-on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  security-events: write   # SARIF upload to Code Scanning
-  contents: read
-
-jobs:
-  scan:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Trigger BreachLens scan + wait + apply gate
-        env:
-          API_URL:       ${{ vars.BREACHLENS_API_URL }}
-          API_TOKEN:     ${{ secrets.BREACHLENS_API_TOKEN }}
-          SEVERITY_GATE: HIGH
-        run: |
-          set -euo pipefail
-          PR=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || echo "")
-
-          # 1. Trigger scan via auto-discovery — no repo-id needed
-          BODY=$(jq -nc \
-            --arg full   "$GITHUB_REPOSITORY" \
-            --arg sha    "$GITHUB_SHA" \
-            --arg branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" \
-            --arg pr     "$PR" \
-            '{githubFullName:$full, commitSha:$sha, branch:$branch}
-             + (if $pr != "" then {prNumber:($pr|tonumber)} else {} end)')
-          SCAN_ID=$(curl -fsS -X POST "$API_URL/api/scans/from-github" \
-            -H "Authorization: Bearer $API_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "$BODY" | jq -r '.scanJobId')
-          echo "Triggered scan: $SCAN_ID"
-
-          # 2. Poll for completion (~5–15 min)
-          STATUS=PENDING
-          DEADLINE=$(( $(date +%s) + 45*60 ))
-          while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" ]]; do
-            (( $(date +%s) > DEADLINE )) && { echo "::error::scan timeout"; exit 1; }
-            sleep 15
-            STATUS=$(curl -fsS "$API_URL/api/scans/$SCAN_ID" \
-              -H "Authorization: Bearer $API_TOKEN" | jq -r '.status')
-            echo "[poll] $STATUS"
-          done
-          [[ "$STATUS" == "FAILED" ]] && { echo "::error::scan FAILED"; exit 1; }
-
-          # 3. Fetch SARIF
-          curl -fsS "$API_URL/api/scans/$SCAN_ID/export.sarif" \
-            -H "Authorization: Bearer $API_TOKEN" -o breachlens.sarif
-
-          # 4. Severity counts + gate
-          C=$(jq '[.runs[].results[] | select(.properties.severity=="CRITICAL")] | length' breachlens.sarif)
-          H=$(jq '[.runs[].results[] | select(.properties.severity=="HIGH")] | length' breachlens.sarif)
-          M=$(jq '[.runs[].results[] | select(.properties.severity=="MEDIUM")] | length' breachlens.sarif)
-          {
-            echo "## BreachLens scan results"
-            echo "| Severity | Count |"
-            echo "|---|---|"
-            echo "| 🔴 Critical | $C |"
-            echo "| 🟠 High     | $H |"
-            echo "| 🟡 Medium   | $M |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          case "$SEVERITY_GATE" in
-            CRITICAL) (( C > 0 ))             && { echo "::error::$C critical"; exit 1; } ;;
-            HIGH)     (( C + H > 0 ))         && { echo "::error::$((C+H)) HIGH+"; exit 1; } ;;
-            MEDIUM)   (( C + H + M > 0 ))     && { echo "::error::$((C+H+M)) MED+"; exit 1; } ;;
-          esac
-
-      - name: Upload SARIF to GitHub Code Scanning
-        if: always() && hashFiles('breachlens.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: breachlens.sarif
-          category:   breachlens
-```
-
-That's the entire workflow. ~70 lines of bash + one trusted upstream action (`github/codeql-action/upload-sarif@v3` from GitHub itself) for the Security-tab integration.
+It asks BreachLens for the verdict in every gate mode and uses the exit codes
+listed under [Versioning](#versioning). It does not set Cloudflare Access
+headers: add them to each `curl` if your deployment needs them.
 
 **Trade-offs vs Pattern A:**
 
 |   | Pattern A (composite) | Pattern B (bash) |
 |---|---|---|
-| Lines of YAML in consumer repo | ~10 | ~70 |
+| Lines of YAML in consumer repo | ~10 | one full workflow file |
 | External action download per run | yes | no |
-| Pinning + version updates | one-line `@v1` bump | edit each consumer repo's bash |
+| Pinning + version updates | one-line `@v2` bump | edit each consumer repo's bash |
 | Marketplace branding | yes | no |
 | Action-parser quirks (the `${{ github.* }}` parser issue) | risk | none |
 | Centralised bug fixes propagate to all consumers | yes | no |
 
-**Use Pattern A when:** you want to ship to teams who shouldn't have to maintain bash. Pin `@v1`; one bump updates every consumer.
+**Use Pattern A when:** you want to ship to teams who shouldn't have to maintain bash. Pin `@v2`; one bump updates every consumer.
 
 **Use Pattern B when:** the repos consuming this are under your direct control. Fewer moving parts, no parser fragility, and you can debug the entire flow inline. **For a self-hosted BreachLens deployment scanning your own org's repos, this is the cleaner pattern.**
 
@@ -245,12 +177,13 @@ Copy the [Quickstart](#quickstart) workflow into `.github/workflows/security.yml
 | `critical-count` | Number of CRITICAL findings on the scan target |
 | `high-count` | Number of HIGH findings |
 | `medium-count` | Number of MEDIUM findings |
+| `exit-code` | 0 pass, 1 findings, 2 coverage incomplete, 3 failed or cancelled, 4 configuration or request error or timeout |
 | `sarif-path` | Local file path of the downloaded SARIF report |
 
 Use them in downstream steps:
 
 ```yaml
-- uses: breachlens-dev/breachlens-action@v1
+- uses: breachlens-dev/breachlens-action@v2
   id: scan
   with: {...}
 
@@ -276,7 +209,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: { security-events: write }
     steps:
-      - uses: breachlens-dev/breachlens-action@v1
+      - uses: breachlens-dev/breachlens-action@v2
         with:
           api-url:        ${{ vars.BREACHLENS_API_URL }}
           api-token:      ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -289,7 +222,7 @@ jobs:
 ### Block PR merges if CRITICAL findings exist, but allow HIGH
 
 ```yaml
-- uses: breachlens-dev/breachlens-action@v1
+- uses: breachlens-dev/breachlens-action@v2
   with:
     api-url:        ${{ vars.BREACHLENS_API_URL }}
     api-token:      ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -300,7 +233,7 @@ jobs:
 ### Container image scan on push to main
 
 ```yaml
-- uses: breachlens-dev/breachlens-action@v1
+- uses: breachlens-dev/breachlens-action@v2
   with:
     api-url:        ${{ vars.BREACHLENS_API_URL }}
     api-token:      ${{ secrets.BREACHLENS_API_TOKEN }}
@@ -327,15 +260,16 @@ just GitHub Actions:
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: 'https://raw.githubusercontent.com/breachlens-dev/breachlens-action/main/gitlab/breachlens-scan.gitlab-ci.yml'
+  - remote: 'https://raw.githubusercontent.com/breachlens-dev/breachlens-action/v2/gitlab/breachlens-scan.gitlab-ci.yml'
 variables:
   BREACHLENS_REPO_ID: "<your-repo-id>"
   BREACHLENS_SEVERITY_GATE: "HIGH"
 ```
 
 **Jenkins** — copy [`jenkins/Jenkinsfile`](./jenkins/Jenkinsfile) into your repo;
-it curls the scan endpoint, polls for completion, and fails the build on the
-severity gate. Credentials come from Jenkins secret bindings — no token in the file.
+it curls the scan endpoint, polls until the scan ends, and passes or fails the
+build on the BreachLens verdict. Credentials come from Jenkins secret
+bindings — no token in the file.
 
 > Prefer not to copy files by hand? Your BreachLens deployment can generate a
 > tailored pipeline file for any of these platforms under
@@ -367,7 +301,7 @@ The `partialFingerprints.breachlensFingerprint` keeps re-uploads stable — when
 | `Invalid or expired API token` | Token was revoked, or the prefix `blt_` was stripped during copy-paste. Verify the token starts with `blt_` and matches the prefix shown in Settings. |
 | `API token missing required scope` (403) | Token doesn't include the scope this Action needs. Mint a new token with `scans:trigger`, `scans:read`, `findings:read`. |
 | Scan times out | Bump `timeout-minutes`. PENTEST_FULL on a real target can take 60+ min; defaults are 45min. |
-| `Severity gate HIGH: found N findings` (gate failure) | The Action did its job — your code has findings at or above the gated severity. Either fix them, or relax the gate (`severity-gate: CRITICAL` → only critical fails). |
+| Exit code 1 (gate failure) | The Action did its job — your code has findings at or above the gated severity. Either fix them, or relax the gate (`severity-gate: CRITICAL` → only critical fails). |
 | SARIF upload fails | Your workflow needs `permissions: security-events: write` at the job or workflow level. |
 
 ---
@@ -377,7 +311,7 @@ The `partialFingerprints.breachlensFingerprint` keeps re-uploads stable — when
 | Scope | Endpoints | When to grant |
 |---|---|---|
 | `scans:trigger` | `POST /api/{repos\|containers\|domains}/:id/scan` | Always — required to run scans |
-| `scans:read` | `GET /api/scans/:id`, `GET /api/scans/:id/export.sarif` | Always — required to poll status + fetch SARIF |
+| `scans:read` | `GET /api/scans/:id`, `GET /api/scans/:id/export.sarif`, `GET /api/scans/:id/policy-verdict` | Always — required to poll status, fetch SARIF and read the gate verdict |
 | `findings:read` | `GET /api/findings`, summary stats | Required if downstream steps query findings beyond the SARIF |
 
 Tokens are **org-scoped** at mint time and cannot escalate to other orgs the user belongs to. The `lastUsedAt` timestamp updates on every authenticated request so operators can see "this token hasn't been used in N days — safe to revoke?"
@@ -405,16 +339,30 @@ For air-gapped deployments where GitHub-hosted runners can't reach your BreachLe
 
 ## Versioning
 
-This Action follows semantic versioning. Pin to a major version for non-breaking auto-updates:
+This Action follows semantic versioning. Pin to a major version for non-breaking auto-updates.
+
+### v2: breaking changes
+
+- BreachLens decides every gate mode, including `none` and `policy`.
+- `none` now fails when scan coverage is incomplete.
+- Exit codes: `0` pass, `1` findings, `2` coverage incomplete, `3` scan failed
+  or cancelled, `4` configuration, request or timeout error.
+- Upgrade the BreachLens API and workers first. Against an older API every run
+  exits `4`.
+
+**Release note:** scans completed before the API upgrade report "coverage
+incomplete" until re-run, because they have no per-scan finding records.
+
+`v1` keeps the previous behaviour.
 
 ```yaml
-uses: breachlens-dev/breachlens-action@v1
+uses: breachlens-dev/breachlens-action@v2
 ```
 
 Or pin to a specific release for fully reproducible CI:
 
 ```yaml
-uses: breachlens-dev/breachlens-action@v1.0.0
+uses: breachlens-dev/breachlens-action@v2.0.0
 ```
 
 ---

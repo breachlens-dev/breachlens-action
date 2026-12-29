@@ -42,7 +42,7 @@ jobs:
         env:
           API_URL:       ${{ vars.BREACHLENS_API_URL }}
           API_TOKEN:     ${{ secrets.BREACHLENS_API_TOKEN }}
-          # CRITICAL | HIGH | MEDIUM | LOW | INFO | none
+          # CRITICAL | HIGH | MEDIUM | LOW | INFO | none | policy
           # Recommended: HIGH (allows MEDIUM noise without blocking).
           SEVERITY_GATE: HIGH
           # Bump for very large repos / PENTEST_FULL targets.
@@ -51,6 +51,19 @@ jobs:
           # SCAN_TYPES: "SAST,SCA,SECRET,IAC,CONTAINER"
         run: |
           set -euo pipefail
+          # Exit codes: 0 pass, 1 findings, 2 coverage incomplete, 3 scan failed or
+          # cancelled, 4 configuration, request or timeout error.
+          trap 'exit 4' ERR
+          # A reused self-hosted workspace must not upload a previous run's report.
+          rm -f breachlens.sarif
+          if [[ -z "$API_URL" || -z "$API_TOKEN" ]]; then
+            echo "::error::Set BREACHLENS_API_URL and BREACHLENS_API_TOKEN"; exit 4
+          fi
+
+          case "$SEVERITY_GATE" in
+            CRITICAL|HIGH|MEDIUM|LOW|INFO|none|policy) ;;
+            *) echo "::error::Invalid severity gate: $SEVERITY_GATE"; exit 4 ;;
+          esac
 
           # ── Auto-discovery context (no repo-id needed) ─────────
           PR=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || echo "")
@@ -67,47 +80,51 @@ jobs:
              + (if $pr    != "" then {prNumber:($pr|tonumber)}      else {} end)
              + (if $types != "" then {scanTypes:($types|split(","))} else {} end)')
           echo "POST $API_URL/api/scans/from-github"
-          RESPONSE=$(curl -fsS -X POST "$API_URL/api/scans/from-github" \
+          RESPONSE=$(curl --max-time 30 -fsS -X POST "$API_URL/api/scans/from-github" \
             -H "Authorization: Bearer $API_TOKEN" \
             -H "Content-Type: application/json" \
             -d "$BODY")
           echo "$RESPONSE" | jq .
 
-          SCAN_ID=$(echo "$RESPONSE" | jq -r '.scanJobId // .id')
-          [[ -z "$SCAN_ID" || "$SCAN_ID" == "null" ]] && {
-            echo "::error::Failed to extract scan ID"; exit 1; }
+          SCAN_ID=$(echo "$RESPONSE" | jq -r '.scanJobId // .id // empty')
+          if [[ -z "$SCAN_ID" ]]; then
+            echo "::error::Failed to extract scan ID"; exit 4
+          fi
           echo "Scan ID: $SCAN_ID"
 
           # ── Poll for completion ─────────────────────────────────
           STATUS=PENDING
           DEADLINE=$(( $(date +%s) + (TIMEOUT_MIN * 60) ))
-          while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" ]]; do
+          while [[ "$STATUS" != "COMPLETED" && "$STATUS" != "FAILED" && "$STATUS" != "CANCELLED" ]]; do
             if (( $(date +%s) > DEADLINE )); then
               echo "::error::Scan exceeded ${TIMEOUT_MIN}-min timeout (last: $STATUS)"
-              exit 1
+              exit 4
             fi
             sleep 15
-            STATUS=$(curl -fsS "$API_URL/api/scans/$SCAN_ID" \
+            STATUS=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID" \
               -H "Authorization: Bearer $API_TOKEN" | jq -r '.status // "UNKNOWN"')
             echo "[poll] $STATUS"
           done
-          if [[ "$STATUS" == "FAILED" ]]; then
-            echo "::error::Scan reported FAILED"
-            exit 1
+          if [[ "$STATUS" == "FAILED" || "$STATUS" == "CANCELLED" ]]; then
+            echo "::error::Scan reported $STATUS"
+            exit 3
           fi
 
           # ── Fetch SARIF ─────────────────────────────────────────
-          curl -fsS "$API_URL/api/scans/$SCAN_ID/export.sarif" \
+          curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/export.sarif" \
             -H "Authorization: Bearer $API_TOKEN" \
             -o breachlens.sarif
           echo "SARIF: $(wc -c < breachlens.sarif) bytes"
 
           # ── Severity breakdown + step summary ───────────────────
-          C=$(jq '[.runs[].results[] | select(.properties.severity == "CRITICAL")] | length' breachlens.sarif)
-          H=$(jq '[.runs[].results[] | select(.properties.severity == "HIGH")]     | length' breachlens.sarif)
-          M=$(jq '[.runs[].results[] | select(.properties.severity == "MEDIUM")]   | length' breachlens.sarif)
-          L=$(jq '[.runs[].results[] | select(.properties.severity == "LOW")]      | length' breachlens.sarif)
-          I=$(jq '[.runs[].results[] | select(.properties.severity == "INFO")]     | length' breachlens.sarif)
+          count_severity() {
+            jq --arg severity "$1" '[.runs[]?.results[]? | select((.suppressions // []) | length == 0) | select(.properties.severity == $severity)] | length' breachlens.sarif
+          }
+          C=$(count_severity CRITICAL)
+          H=$(count_severity HIGH)
+          M=$(count_severity MEDIUM)
+          L=$(count_severity LOW)
+          I=$(count_severity INFO)
 
           {
             echo "## BreachLens scan results"
@@ -125,15 +142,38 @@ jobs:
             echo "**Scan:** \`$SCAN_ID\` · **Repo:** \`$GITHUB_REPOSITORY\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # ── Apply severity gate ─────────────────────────────────
-          case "$SEVERITY_GATE" in
-            CRITICAL) (( C > 0 ))             && { echo "::error::$C CRITICAL findings"; exit 1; } ;;
-            HIGH)     (( C + H > 0 ))         && { echo "::error::$((C+H)) HIGH+ findings"; exit 1; } ;;
-            MEDIUM)   (( C + H + M > 0 ))     && { echo "::error::$((C+H+M)) MEDIUM+ findings"; exit 1; } ;;
-            LOW)      (( C + H + M + L > 0 )) && { echo "::error::$((C+H+M+L)) LOW+ findings"; exit 1; } ;;
-            INFO)     (( C + H + M + L + I > 0 )) && { echo "::error::$((C+H+M+L+I)) total findings"; exit 1; } ;;
-            none)     echo "✓ Severity gate disabled" ;;
-          esac
+          # The server decides every gate mode. SARIF counts are for display.
+          if ! VERDICT=$(curl --max-time 30 -fsS "$API_URL/api/scans/$SCAN_ID/policy-verdict?gate=$SEVERITY_GATE" -H "Authorization: Bearer $API_TOKEN"); then
+            echo "::error::Could not get the BreachLens verdict. Check the API version and connection."
+            exit 4
+          fi
+          if ! printf '%s\n' "$VERDICT" | jq -es '
+            length == 1 and (.[0] |
+              type == "object" and has("reason") and
+              (.violations | type == "array" and all(.[]; type == "object" and (.message | type == "string"))) and
+              (
+                (.passed == true and (.verdict == "success" or .verdict == "neutral") and
+                 .reason == null and (.violations | length == 0)) or
+                (.passed == false and .verdict == "failure" and
+                 (.reason == "findings" or .reason == "coverage incomplete" or .reason == "scan failed"))
+              )
+            )
+          ' >/dev/null; then
+            echo "::error::Invalid BreachLens policy-verdict response."
+            exit 4
+          fi
+          if [ "$(printf '%s\n' "$VERDICT" | jq -r '.passed')" = "false" ]; then
+            REASON=$(printf '%s\n' "$VERDICT" | jq -r '.reason')
+            echo "::error::BreachLens gate $SEVERITY_GATE: $REASON"
+            printf '%s\n' "$VERDICT" | jq -r '.violations[]? | .message'
+            case "$REASON" in
+              findings) exit 1 ;;
+              'coverage incomplete') exit 2 ;;
+              'scan failed') exit 3 ;;
+              *) exit 4 ;;
+            esac
+          fi
+          echo "BreachLens gate $SEVERITY_GATE: passed."
 
       # ── Upload SARIF to GitHub Code Scanning ─────────────────────
       # Always runs (even after gate failure) so findings appear in

@@ -44,10 +44,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: BreachLens scan
-        uses: ./.github/actions/breachlens-scan
-        # In your own repo, reference the published Action:
-        #   uses: fayezrajab84-hue/breachlens@v1
-        # (publishing to GitHub Marketplace is a Phase A5 task)
+        uses: breachlens-dev/breachlens-action@v2
         with:
           api-url:   ${{ vars.BREACHLENS_API_URL }}
           api-token: ${{ secrets.BREACHLENS_API_TOKEN }}
